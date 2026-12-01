@@ -31,28 +31,28 @@ def session_cookies(raw, origin):
 def check_page(page, origin, timeout=60000):
     """Return (newly submitted, points) only after seeing today's ledger entry."""
     url = origin + "/console/checkin"
-    response = page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-    if response and response.headers.get("cf-mitigated") == "challenge":
-        raise VerificationRequired()
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     day = f"{now.month}/{now.day}"
     recorded = page.locator(f'main [title^="{day} ✓"]')
     missing = page.locator(f'main [title="{day}"]')
     login = page.locator('a[href="/authenticate"]:visible, input[type="email"]:visible').first
-    try:
-        recorded.or_(missing).or_(login).first.wait_for(timeout=timeout)
-    except PlaywrightTimeout:
-        if page.title().lower().startswith("just a moment"):
-            raise VerificationRequired() from None
-        has_punch = page.get_by_role("heading", name="Daily Punch").count() > 0
-        labels = page.locator("main [title]").evaluate_all(
-            "els => els.map(el => el.title).filter(s => /^\\d{1,2}\\/\\d{1,2}(?: |$)/.test(s))")
-        latest = next((v.split(" ")[0] for v in reversed(labels)), "无")
-        status = response.status if response else "未知"
-        raise CheckinPageError(f"官网未载入当天记录（HTTP {status}，签到栏 {has_punch}，最后日期 {latest}）。") from None
+    for attempt in range(2):
+        try:
+            response = page.goto(url, wait_until="domcontentloaded", timeout=timeout)
+            if response and response.headers.get("cf-mitigated") == "challenge":
+                raise VerificationRequired()
+            recorded.or_(missing).or_(login).first.wait_for(timeout=timeout)
+            break
+        except PlaywrightTimeout:
+            if page.title().lower().startswith("just a moment"):
+                raise VerificationRequired() from None
+            if attempt:
+                raise CheckinPageError("官网签到页加载超时，两次打开都未能读取当天记录。") from None
     if login.is_visible() or urlsplit(page.url).hostname != urlsplit(origin).hostname:
         raise CheckinPageError("官网要求重新登录，请更新 GitHub Secret GLADOS_COOKIES。")
-    button = page.get_by_role("button", name="Checkin", exact=True).and_(page.locator("button:enabled"))
+    # During startup the site briefly renders an unauthenticated placeholder button.
+    signed_in = page.locator('body:has(a[href="/console/checkin"]) main')
+    button = signed_in.get_by_role("button", name="Checkin", exact=True).and_(page.locator("button:enabled"))
     submitted = False
     if not recorded.is_visible():
         try:
