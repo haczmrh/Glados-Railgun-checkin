@@ -16,6 +16,7 @@ class CheckinStatus(Enum):
     SUCCESS = 0
     REPEAT = 1
     FAILURE = -2
+    VERIFICATION_REQUIRED = 5
 
 
 class ExchangePlan(Enum):
@@ -329,6 +330,24 @@ class API:
 
         return result
 
+    def browser_checkin(self, cookie):
+        from browser_checkin import CheckinPageError, VerificationRequired, check_in_browser
+
+        try:
+            submitted, points = check_in_browser(self.domain, cookie)
+        except VerificationRequired:
+            return {"status": "等待官网人机验证", "code": CheckinStatus.VERIFICATION_REQUIRED,
+                    "points": "0"}
+        except CheckinPageError as error:
+            return {"status": str(error), "code": CheckinStatus.FAILURE, "points": "0"}
+        except Exception as error:
+            # Browser exceptions may include private request data.
+            return {"status": f"官网签到页读取失败 ({type(error).__name__})",
+                    "code": CheckinStatus.FAILURE, "points": "0"}
+        return {"status": f"官网当天记录 +{points} 分（" + ("本次签到）" if submitted else "此前已签到）"),
+                "code": CheckinStatus.SUCCESS if submitted else CheckinStatus.REPEAT,
+                "points": points if submitted else "0"}
+
     @log_method
     def get_status(self, cookies: str) -> Tuple[str, int]:
         """获取状态"""
@@ -489,10 +508,14 @@ class Checker:
 
             # 2. 签到
             self._log(cookie_idx, domain, LogEmoji.CHECKIN, "执行签到")
-            checkin_result = api.checkin(cookie)
+            if domain == "glados.cloud" and os.environ.get("GLADOS_CHECKIN_MODE") == "browser":
+                checkin_result = api.browser_checkin(cookie)
+            else:
+                checkin_result = api.checkin(cookie)
             result.status = checkin_result["status"]
             result.code = checkin_result.get("code", CheckinStatus.FAILURE)
-            if result.code == CheckinStatus.FAILURE:
+            result.points = checkin_result.get("points", "0")
+            if result.code not in (CheckinStatus.SUCCESS, CheckinStatus.REPEAT):
                 return result
 
             # 3. 获取积分
@@ -508,7 +531,8 @@ class Checker:
                 LogEmoji.EXCHANGE,
                 f"开始兑换 {self.config.exchange_plan} (需要 {required_points} 积分)",
             )
-            result.exchange = api.exchange(cookie, self.config.exchange_plan, required_points)
+            if points_num >= required_points:
+                result.exchange = api.exchange(cookie, self.config.exchange_plan, required_points)
 
         return result
 
@@ -524,12 +548,17 @@ class Checker:
         repeat_count = sum(1 for r in results if r["code"] == CheckinStatus.REPEAT)
         fail_count = sum(1 for r in results if r["code"] == CheckinStatus.FAILURE)
 
+        pending = sum(r["code"] == CheckinStatus.VERIFICATION_REQUIRED for r in results)
         title = f"GLaDOS 签到, 成功{success_count}, 失败{fail_count}, 重复{repeat_count}"
+        if pending:
+            title += f", 待验证{pending}"
 
         send_content_lines = []
         log_content_lines = []
         for i, res in enumerate(results, 1):
             line = f"#{i} P:{res['points']} 剩余:{res['days']} 总积分:{res['points_total']} | {res['status']} | {res['exchange']}"
+            if res["code"] == CheckinStatus.VERIFICATION_REQUIRED:
+                line = f"#{i} 等待人机验证，打开 https://{res['domain']}/console/checkin 完成今日签到。"
             send_content_lines.append(line)
 
             if self.config.verbose:
@@ -563,7 +592,13 @@ def main():
             logger.info(f"{LogEmoji.START} 步骤 2: 执行签到")
             checker = Checker(config)
             checker.checkin_all()
-            exit_code = int(any(result.code == CheckinStatus.FAILURE for result in checker.results))
+            exit_code = int(any(r.code not in (CheckinStatus.SUCCESS, CheckinStatus.REPEAT)
+                                for r in checker.results))
+            if os.environ.get("GITHUB_OUTPUT") and any(
+                r.code == CheckinStatus.VERIFICATION_REQUIRED for r in checker.results
+            ):
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+                    print("verification_required=true", file=output)
 
             # 3. 格式化结果
             logger.info(f"{LogEmoji.START} 步骤 3: 格式化结果")

@@ -41,14 +41,20 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install requests
-        pip install pypushdeer
+        pip install pypushdeer playwright==1.65.2
+        google-chrome --version
+
+    - name: Test check-in behavior
+      run: python -m unittest discover -q
 
     # 执行 签到脚本
     - name: Running checkin
+      id: checkin
       run: |
         python checkin.py
       env:
         PUSHDEER_SENDKEY: ${{ secrets.PUSHDEER_SENDKEY }}
+        GLADOS_CHECKIN_MODE: browser
         GLADOS_USER_AGENT: ${{ vars.GLADOS_USER_AGENT }}
         GLADOS_DOMAINS: ${{ vars.GLADOS_DOMAINS }}
         GLADOS_COOKIES: ${{ secrets.GLADOS_COOKIES }}
@@ -59,6 +65,7 @@ jobs:
       if: failure()
       run: python3 notify_bark.py
       env:
+        VERIFICATION_REQUIRED: ${{ steps.checkin.outputs.verification_required }}
         BARK_URL: ${{ secrets.BARK_URL }}
         CHECKIN_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
